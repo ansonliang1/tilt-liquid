@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tilt liquid</title>
+<meta name="claude:search" content="A small square, widget-sized tank of lime liquid that sloshes in real time on a blue ground. Tilt the phone and the liquid follows the gyroscope, or drag to tip it where motion sensors are blocked. A fluid simulation toy, like a pocket spirit level or liquid physics app.">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Tilt liquid">
+<meta name="theme-color" content="#1d4fd8">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#1d4fd8,#0d2258);--ink:#fff;--glass:light-dark(#f4f8dc,#16240a);--btn:light-dark(#fff,#c8ec2c);--btnink:light-dark(#12389f,#0d2258)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:500 16px/1.4 ui-rounded,"SF Pro Rounded",system-ui,sans-serif;overflow:hidden;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+main{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;padding:max(16px,env(safe-area-inset-top)) 16px max(16px,env(safe-area-inset-bottom));touch-action:none}
+#tank{width:clamp(170px,48vw,220px);aspect-ratio:1;border-radius:22%;background:var(--glass);overflow:hidden;box-shadow:0 14px 30px #0005;cursor:grab;isolation:isolate}
+#tank:active{cursor:grabbing}
+canvas{display:block;width:100%;height:100%;touch-action:none}
+p{margin:0;min-height:2.8em;max-width:30ch;text-align:center;text-wrap:balance}
+button{min-height:44px;padding:0 24px;border:0;border-radius:22px;background:var(--btn);color:var(--btnink);font:inherit;font-weight:700;cursor:pointer}
+button:focus-visible{outline:3px solid #fff;outline-offset:3px}
+button.off{visibility:hidden}
+</style>
+</head>
+<body>
+<main>
+  <div id="tank"><canvas id="c" role="img" aria-label="Lime liquid sloshing in a small square tank"></canvas></div>
+  <p id="msg" aria-live="polite">Drag to tip the liquid.</p>
+  <button id="go" type="button">Use phone tilt</button>
+</main>
+<script>
+{
+// ---------- Fluid: FLIP on a small grid. Width of the tank = 1, y points down ----------
+const N = 34, H = 1 / N, M = N * N, R = 0.3 * H, LO = H, HI = 1 - H;
+const CORNER = 0.22 * (HI - LO), FILL = 0.46, G = 5.5, FLIP = 0.94, DRAG = 0.9;
+const u = new Float32Array(M), v = new Float32Array(M), pu = new Float32Array(M), pv = new Float32Array(M);
+const wu = new Float32Array(M), wv = new Float32Array(M), solid = new Uint8Array(M), wet = new Uint8Array(M), dens = new Float32Array(M);
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+
+// Keeps a point inside the rounded tank, returns true when it had to move
+const out = { x: 0, y: 0, nx: 0, ny: 0 };
+function wall(x, y, pad) {
+  const a = LO + pad, b = HI - pad, r = CORNER - pad;
+  out.x = clamp(x, a, b); out.y = clamp(y, a, b); out.nx = x - out.x; out.ny = y - out.y;
+  const cx = clamp(out.x, a + r, b - r), cy = clamp(out.y, a + r, b - r), dx = out.x - cx, dy = out.y - cy;
+  if (dx && dy) {
+    const d = Math.hypot(dx, dy);
+    if (d > r) { out.nx = dx / d; out.ny = dy / d; out.x = cx + out.nx * r; out.y = cy + out.ny * r; return true; }
+  }
+  return !!(out.nx || out.ny);
+}
+for (let i = 0; i < N; i++) for (let j = 0; j < N; j++)
+  solid[i * N + j] = i < 1 || j < 1 || i > N - 2 || j > N - 2 || wall((i + .5) * H, (j + .5) * H, 0) ? 1 : 0;
+
+const px = [], py = [];
+for (let row = 0, y = HI - R; y > HI - FILL * (HI - LO); row++, y -= R * Math.sqrt(3))
+  for (let x = LO + R + (row & 1 ? R : 0); x < HI - R; x += 2 * R)
+    if (!wall(x, y, R)) { px.push(x); py.push(y); }
+const P = px.length, X = Float32Array.from(px), Y = Float32Array.from(py);
+const VX = new Float32Array(P), VY = new Float32Array(P);
+
+// Spatial hash that keeps particles apart
+const HS = 2.2 * R, HN = Math.ceil(1 / HS) + 1, start = new Int32Array(HN * HN + 1), ids = new Int32Array(P);
+const hc = k => clamp(X[k] / HS | 0, 0, HN - 1) * HN + clamp(Y[k] / HS | 0, 0, HN - 1);
+function separate(times) {
+  start.fill(0);
+  for (let k = 0; k < P; k++) start[hc(k)]++;
+  for (let c = 1; c <= HN * HN; c++) start[c] += start[c - 1];
+  for (let k = 0; k < P; k++) ids[--start[hc(k)]] = k;
+  const min = 2 * R, min2 = min * min;
+  while (times--) for (let k = 0; k < P; k++) {
+    const ci = X[k] / HS | 0, cj = Y[k] / HS | 0;
+    for (let i = Math.max(ci - 1, 0); i <= Math.min(ci + 1, HN - 1); i++)
+      for (let j = Math.max(cj - 1, 0); j <= Math.min(cj + 1, HN - 1); j++) {
+        const c = i * HN + j;
+        for (let q = start[c]; q < start[c + 1]; q++) {
+          const o = ids[q]; if (o === k) continue;
+          const dx = X[o] - X[k], dy = Y[o] - Y[k], d2 = dx * dx + dy * dy;
+          if (d2 > min2 || d2 === 0) continue;
+          const d = Math.sqrt(d2), s = .5 * (min - d) / d;
+          X[k] -= dx * s; Y[k] -= dy * s; X[o] += dx * s; Y[o] += dy * s;
+        }
+      }
+  }
+}
+function collide() {
+  for (let k = 0; k < P; k++) if (wall(X[k], Y[k], R)) {
+    X[k] = out.x; Y[k] = out.y;
+    const l = Math.hypot(out.nx, out.ny) || 1, nx = out.nx / l, ny = out.ny / l, d = VX[k] * nx + VY[k] * ny;
+    if (d > 0) { VX[k] -= d * nx; VY[k] -= d * ny; }
+  }
+}
+
+// Bilinear weights for a field stored at offset (ox, oy) in its cell
+let a0, a1, a2, a3, w0, w1, w2, w3;
+function weigh(x, y, ox, oy) {
+  const gx = clamp(x / H - ox, 0, N - 1.001), gy = clamp(y / H - oy, 0, N - 1.001), i = gx | 0, j = gy | 0, s = gx - i, t = gy - j;
+  a0 = i * N + j; a1 = a0 + N; a2 = a1 + 1; a3 = a0 + 1;
+  w0 = (1 - s) * (1 - t); w1 = s * (1 - t); w2 = s * t; w3 = (1 - s) * t;
+}
+function splat(f, w, vel, ox, oy) {
+  f.fill(0); w.fill(0);
+  for (let k = 0; k < P; k++) {
+    weigh(X[k], Y[k], ox, oy); const q = vel[k];
+    f[a0] += q * w0; f[a1] += q * w1; f[a2] += q * w2; f[a3] += q * w3;
+    w[a0] += w0; w[a1] += w1; w[a2] += w2; w[a3] += w3;
+  }
+  for (let c = 0; c < M; c++) if (w[c]) f[c] /= w[c];
+}
+function gather(f, old, w, vel, ox, oy) {
+  for (let k = 0; k < P; k++) {
+    weigh(X[k], Y[k], ox, oy);
+    const b0 = w[a0] ? w0 : 0, b1 = w[a1] ? w1 : 0, b2 = w[a2] ? w2 : 0, b3 = w[a3] ? w3 : 0, s = b0 + b1 + b2 + b3;
+    if (!s) continue;
+    const pic = (b0 * f[a0] + b1 * f[a1] + b2 * f[a2] + b3 * f[a3]) / s;
+    const was = (b0 * old[a0] + b1 * old[a1] + b2 * old[a2] + b3 * old[a3]) / s;
+    vel[k] = pic * (1 - FLIP) + (vel[k] + pic - was) * FLIP;
+  }
+}
+let rest = 0;
+function step(dt, gx, gy) {
+  for (let k = 0; k < P; k++) {
+    VX[k] += (gx - VX[k] * DRAG) * dt; VY[k] += (gy - VY[k] * DRAG) * dt;
+    const s = Math.hypot(VX[k], VY[k]); if (s > 4) { VX[k] *= 4 / s; VY[k] *= 4 / s; }
+    X[k] += VX[k] * dt; Y[k] += VY[k] * dt;
+  }
+  collide(); separate(2); collide();
+  wet.fill(0); dens.fill(0);
+  for (let k = 0; k < P; k++) {
+    wet[(X[k] / H | 0) * N + (Y[k] / H | 0)] = 1;
+    weigh(X[k], Y[k], .5, .5); dens[a0] += w0; dens[a1] += w1; dens[a2] += w2; dens[a3] += w3;
+  }
+  if (!rest) { let s = 0, n = 0; for (let c = 0; c < M; c++) if (wet[c]) { s += dens[c]; n++; } rest = s / n; }
+  splat(u, wu, VX, 0, .5); splat(v, wv, VY, .5, 0);
+  for (let i = 1; i < N; i++) for (let j = 1; j < N; j++) {
+    const c = i * N + j;
+    if (solid[c] || solid[c - N]) u[c] = 0;
+    if (solid[c] || solid[c - 1]) v[c] = 0;
+  }
+  pu.set(u); pv.set(v);
+  for (let it = 0; it < 32; it++) for (let i = 1; i < N - 1; i++) for (let j = 1; j < N - 1; j++) {
+    const c = i * N + j; if (!wet[c] || solid[c]) continue;
+    const l = 1 - solid[c - N], r = 1 - solid[c + N], t = 1 - solid[c - 1], b = 1 - solid[c + 1], s = l + r + t + b; if (!s) continue;
+    let div = u[c + N] - u[c] + v[c + 1] - v[c];
+    const extra = dens[c] - rest; if (extra > 0) div -= .12 * extra;
+    const p = -div / s * 1.85;
+    u[c] -= l * p; u[c + N] += r * p; v[c] -= t * p; v[c + 1] += b * p;
+  }
+  gather(u, pu, wu, VX, 0, .5); gather(v, pv, wv, VY, .5, 0);
+}
+
+// ---------- Drawing: soft dots add up to a field, a second pass cuts it into liquid ----------
+const cv = document.getElementById('c'), tank = document.getElementById('tank'), msg = document.getElementById('msg'), go = document.getElementById('go');
+const gl = cv.getContext('webgl', { alpha: true, premultipliedAlpha: true, antialias: false });
+let draw = () => {};
+if (gl) {
+  const prog = (vs, fs) => {
+    const p = gl.createProgram();
+    for (const [t, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, 'precision highp float;' + fs]]) {
+      const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); gl.attachShader(p, o);
+    }
+    gl.bindAttribLocation(p, 0, 'a'); gl.linkProgram(p); return p;
+  };
+  const dots = prog('attribute vec3 a;uniform float s;varying float f;void main(){f=a.z;gl_Position=vec4(a.x*2.-1.,1.-a.y*2.,0,1);gl_PointSize=s;}',
+    'varying float f;void main(){float d=length(gl_PointCoord-.5)*2.;float w=max(0.,1.-d*d);w=w*w*.155;gl_FragColor=vec4(w,w*f,0,w);}');
+  const skin = prog('attribute vec2 a;varying vec2 p;void main(){p=a*.5+.5;gl_Position=vec4(a,0,1);}',
+    `varying vec2 p;uniform sampler2D t;uniform float e;uniform vec2 g;
+    float F(vec2 q){return texture2D(t,q).r;}
+    void main(){
+      vec4 q=texture2D(t,p);float d=q.r;
+      vec2 n=vec2(F(p+vec2(e,0))-F(p-vec2(e,0)),F(p+vec2(0,e))-F(p-vec2(0,e)));
+      float a=smoothstep(.30,.36,d);
+      float rim=1.-smoothstep(.36,.72,d);
+      float up=dot(normalize(n+1e-5),g);
+      float deep=clamp(dot(p-.5,g)+.5,0.,1.);
+      vec3 c=mix(vec3(.80,.94,.16),vec3(.44,.72,.02),deep);
+      float foam=smoothstep(.22,.75,q.g/max(d,.01));
+      c=mix(c,vec3(.93,1.,.62),foam*.65);
+      c=mix(c,vec3(.97,1.,.74),rim*smoothstep(.1,.9,up)*.85);
+      gl_FragColor=vec4(c*a,a);
+    }`);
+  const pts = new Float32Array(P * 3), bp = gl.createBuffer(), bq = gl.createBuffer(), tex = gl.createTexture(), fb = gl.createFramebuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, bq); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  const size = () => {
+    const w = Math.round(tank.clientWidth * Math.min(devicePixelRatio || 1, 3)); if (!w || w === cv.width) return;
+    cv.width = cv.height = w;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, w, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    for (const [k, x] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, x);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  };
+  const un = (p, k) => gl.getUniformLocation(p, k), uS = un(dots, 's'), uE = un(skin, 'e'), uG = un(skin, 'g');
+  // The liquid runs a little past the walls, so no gap shows at the glass
+  const A = LO + R * 1.6, K = 1 / (HI - LO - R * 3.2);
+  draw = (gx, gy) => {
+    size(); const w = cv.width;
+    for (let k = 0; k < P; k++) { pts[k * 3] = (X[k] - A) * K; pts[k * 3 + 1] = (Y[k] - A) * K; pts[k * 3 + 2] = Math.min(1, Math.hypot(VX[k], VY[k]) / 3); }
+    gl.viewport(0, 0, w, w);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(dots); gl.uniform1f(uS, w * H * K * 3.0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, bp); gl.bufferData(gl.ARRAY_BUFFER, pts, gl.DYNAMIC_DRAW); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.drawArrays(gl.POINTS, 0, P);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.disable(gl.BLEND); gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(skin); gl.uniform1f(uE, 2.5 / w); gl.uniform2f(uG, gx, -gy);
+    gl.bindBuffer(gl.ARRAY_BUFFER, bq); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  };
+} else msg.textContent = 'This browser can’t draw the liquid (WebGL is off).';
+
+// ---------- Tilt: from the sensors, or from a finger ----------
+let gx = 0, gy = 1, tx = 0, ty = 1, live = false, sign = 0, tilt = null;
+const say = t => { msg.textContent = t; };
+const turn = (x, y) => { // device axes (y up) to screen axes (y down), also in landscape
+  const a = ((screen.orientation && screen.orientation.angle) || window.orientation || 0) * Math.PI / 180;
+  return [x * Math.cos(a) - y * Math.sin(a), -(x * Math.sin(a) + y * Math.cos(a))];
+};
+function awake() { if (live) return; live = true; go.classList.add('off'); say('Tilt or shake your phone.'); }
+function onTilt(e) {
+  if (e.beta == null || e.gamma == null) return;
+  const b = e.beta * Math.PI / 180, c = e.gamma * Math.PI / 180;
+  tilt = [Math.cos(b) * Math.sin(c), -Math.sin(b)];
+  awake(); if (!sign) [tx, ty] = turn(...tilt);
+}
+function onMove(e) { // includes shakes. iPhone and Android report opposite signs, so compare with the tilt
+  const a = e.accelerationIncludingGravity; if (!a || a.x == null) return;
+  if (tilt) { const d = a.x * tilt[0] + a.y * tilt[1]; if (Math.abs(d) > 3) sign = d > 0 ? 1 : -1; }
+  if (!sign) return;
+  [tx, ty] = turn(a.x * sign / 9.81, a.y * sign / 9.81);
+  const l = Math.hypot(tx, ty); if (l > 3) { tx *= 3 / l; ty *= 3 / l; }
+}
+const listen = () => { addEventListener('deviceorientation', onTilt); addEventListener('devicemotion', onMove); };
+const blocked = () => say(window.top !== window ? 'Motion is blocked in this viewer. Drag to tip the liquid.' : !isSecureContext ? 'Tilt needs an https page. Drag to tip the liquid.' : 'No motion sensor found. Drag to tip the liquid.');
+go.addEventListener('click', async () => {
+  try {
+    const O = window.DeviceOrientationEvent, D = window.DeviceMotionEvent;
+    if (!O || !isSecureContext) return blocked();
+    const asks = [O, D].filter(E => E && E.requestPermission).map(E => E.requestPermission());
+    if ((await Promise.all(asks)).some(r => r !== 'granted')) return window.top !== window ? blocked() : say('Motion access is off. Close and reopen the page to allow it.');
+    setTimeout(() => { if (!live) blocked(); }, 1200);
+  } catch { blocked(); }
+});
+listen(); // most Android browsers start by themselves, iPhone waits for the button
+
+const aim = e => {
+  const r = tank.getBoundingClientRect(), x = (e.clientX - r.left - r.width / 2) / r.width, y = (e.clientY - r.top - r.height / 2) / r.height, l = Math.hypot(x, y);
+  if (l > .08) { tx = x / l * 1.2; ty = y / l * 1.2; }
+};
+let held = false;
+tank.addEventListener('pointerdown', e => { if (live) return; held = true; try { tank.setPointerCapture(e.pointerId); } catch {} aim(e); });
+tank.addEventListener('pointermove', e => { if (held && !live) aim(e); });
+for (const t of ['pointerup', 'pointercancel']) tank.addEventListener(t, () => { if (!held) return; held = false; if (!live) { tx = 0; ty = 1; } });
+
+// ---------- Clock ----------
+const DT = 1 / 120; let last = 0, debt = 0, sx = 0, sy = 1;
+function frame(t) {
+  requestAnimationFrame(frame);
+  debt = Math.min(debt + Math.min((t - last) / 1000, .05), .035); last = t;
+  while (debt >= DT) { gx += (tx - gx) * .2; gy += (ty - gy) * .2; step(DT, gx * G, gy * G); debt -= DT; }
+  const l = Math.hypot(gx, gy); if (l > .15) { sx += (gx / l - sx) * .12; sy += (gy / l - sy) * .12; }
+  draw(sx, sy);
+}
+requestAnimationFrame(t => { last = t; frame(t); });
+}
+</script>
+</body>
+</html>
